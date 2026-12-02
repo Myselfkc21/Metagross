@@ -1,49 +1,51 @@
 {
-  "name": "tool-calling",
-  "version": "0.0.1",
-  "description": "",
+  "name": "metagross",
+  "version": "0.1.0",
+  "description": "Multi-agent workflow execution engine: run LLM agents as a DAG with parallel execution and live SSE updates.",
   "author": "",
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
     "build": "nest build",
-    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
-    "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
+    "format": "prettier --write \"src/**/*.ts\"",
+    "lint": "eslint \"src/**/*.ts\"",
+    "lint:fix": "eslint \"src/**/*.ts\" --fix",
+    "typecheck": "tsc --noEmit",
     "test": "jest",
     "test:watch": "jest --watch",
     "test:cov": "jest --coverage",
-    "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
-    "test:e2e": "jest --config ./test/jest-e2e.json",
-    "migration:create": "npx typeorm-ts-node-commonjs migration:create src/database/migrations/CreateUsersTable",
-    "seed:run": "ts-node ./node_modules/typeorm-extension/bin/cli.cjs seed:run  -d src/config/typeorm.config.ts",
-    "migration:run": "npx typeorm-ts-node-commonjs migration:run -d src/config/typeorm.config.ts"
+    "typeorm": "typeorm-ts-node-commonjs -d src/config/data-source.ts",
+    "migration:create": "typeorm-ts-node-commonjs migration:create",
+    "migration:generate": "npm run typeorm -- migration:generate",
+    "migration:run": "npm run typeorm -- migration:run",
+    "migration:revert": "npm run typeorm -- migration:revert",
+    "migration:run:prod": "typeorm migration:run -d dist/config/data-source.js",
+    "load-test": "k6 run scripts/load-test/execution.k6.js"
   },
   "dependencies": {
-    "@nestjs/bull": "^11.0.4",
     "@nestjs/bullmq": "^11.0.4",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.3",
     "@nestjs/core": "^11.0.1",
+    "@nestjs/jwt": "^11.0.2",
     "@nestjs/mapped-types": "*",
-    "@nestjs/microservices": "^11.1.16",
     "@nestjs/platform-express": "^11.0.1",
     "@nestjs/swagger": "^11.2.6",
     "@nestjs/typeorm": "^11.0.0",
-    "bcrypt": "^6.0.0",
     "bullmq": "^5.71.0",
-    "config": "^4.4.1",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.4",
+    "dotenv": "^18.0.10",
+    "google-auth-library": "^11.3.4",
     "ioredis": "^5.10.0",
-    "luxon": "^3.7.2",
     "mysql2": "^3.19.1",
-    "nestjs-i18n": "^10.6.0",
     "openai": "^6.32.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
-    "slugify": "^1.6.6",
     "typeorm": "^0.3.28"
   },
   "devDependencies": {
@@ -54,7 +56,6 @@
     "@nestjs/testing": "^11.0.1",
     "@swc/cli": "^0.6.0",
     "@swc/core": "^1.10.7",
-    "@types/bull": "^3.15.9",
     "@types/express": "^5.0.0",
     "@types/jest": "^29.5.14",
     "@types/node": "^22.10.7",
@@ -86,9 +87,18 @@
       "^.+\\.(t|j)s$": "ts-jest"
     },
     "collectCoverageFrom": [
-      "**/*.(t|j)s"
+      "**/*.ts",
+      "!**/*.module.ts",
+      "!main.ts",
+      "!database/migrations/**"
     ],
     "coverageDirectory": "../coverage",
-    "testEnvironment": "node"
+    "testEnvironment": "node",
+    "setupFiles": [
+      "reflect-metadata"
+    ]
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

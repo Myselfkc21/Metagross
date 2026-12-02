@@ -1,145 +1,179 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import OpenAI from 'openai';
-import { workflowGraph } from 'src/types/types';
-import * as dotenv from 'dotenv';
-dotenv.config();
+import type { AppConfig } from '../../config/configuration';
+import type { WorkflowNode } from '../../modules/workflow/dto/workflow-graph.dto';
+import type { TokenUsage } from './pricing';
+import { AgentTool, TOOL_REGISTRY } from './tools';
 
+/** The OpenAI account has no credits left; retrying will not help. */
 export class OpenAIQuotaExceededError extends Error {
-  constructor(message = 'OpenAI credits exhausted. Please top up your account.') {
+  constructor(
+    message = 'OpenAI credits are exhausted. Top up the account and retry the execution.',
+  ) {
     super(message);
     this.name = 'OpenAIQuotaExceededError';
   }
 }
 
+type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam;
+
+export interface AgentResult {
+  output: string;
+  /** Model that produced the answer. */
+  model: string;
+  /** Summed over every round of the tool-calling loop. */
+  usage: TokenUsage;
+}
+
 @Injectable()
 export class AgentService {
-  private openai: OpenAI;
-  constructor() {
-    this.openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY || '',
-    });
+  private readonly logger = new Logger(AgentService.name);
+  private readonly openai: OpenAI;
+  private readonly settings: AppConfig['openai'] & AppConfig['agent'];
+
+  constructor(config: ConfigService<AppConfig, true>) {
+    const openai = config.get('openai', { infer: true });
+    this.settings = { ...openai, ...config.get('agent', { infer: true }) };
+    this.openai = new OpenAI({ apiKey: openai.apiKey });
   }
 
-  private tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
-    {
-      type: 'function',
-      function: {
-        name: 'get_weather',
-        description: "Get today's weather for a city",
-        parameters: {
-          type: 'object',
-          properties: {
-            city: {
-              type: 'string',
-              description: 'City name like New York or Tokyo',
-            },
-          },
-          required: ['city'],
-        },
-      },
-    },
-    {
-      type: 'function',
-      function: {
-        name: 'get_time',
-        description: 'Get the current time in the given timezone',
-        parameters: {
-          type: 'object',
-          properties: {
-            timezone: {
-              type: 'string',
-              description: 'Timezone like Asia/Tokyo or America/New_York',
-            },
-          },
-          required: ['timezone'],
-        },
-      },
-    },
-  ];
-
-  async getWeather(city: string) {
-    return JSON.stringify({
-      city,
-      temperature: 23,
-      unit: 'C',
-    });
+  /** Definitions of the tools agents can call. */
+  get availableTools(): AgentTool['definition'][] {
+    return [...TOOL_REGISTRY.values()].map((tool) => tool.definition);
   }
 
-  async getTime(timezone: string) {
-    return JSON.stringify({
-      timezone,
-      time: new Date().toLocaleTimeString('en-US', { timeZone: timezone }),
-    });
-  }
+  /**
+   * Runs one agent: sends its prompt and input to the model, executes any
+   * tool calls, and loops until the model returns a final answer or the
+   * iteration limit is reached.
+   */
+  async run(node: WorkflowNode, input: string): Promise<AgentResult> {
+    const model = node.model || this.settings.defaultModel;
+    const usage: TokenUsage = { promptTokens: 0, completionTokens: 0 };
+    const tools = (node.tools ?? [])
+      .map((tool) =>
+        tool.type === 'function'
+          ? TOOL_REGISTRY.get(tool.function.name)
+          : undefined,
+      )
+      .filter((tool): tool is AgentTool => tool !== undefined);
+    const toolDefinitions = tools.map((tool) => tool.definition);
 
-  private isOpenAIQuotaError(error: any): boolean {
-    return (
-      error?.status === 429 &&
-      (error?.code === 'insufficient_quota' ||
-        error?.type === 'insufficient_quota' ||
-        error?.error?.code === 'insufficient_quota')
-    );
-  }
-
-  async sendMessage(node: workflowGraph['nodes'][0], input: string) {
-    const { prompt, type } = node;
-    const messages: any[] = [
-      { role: 'system', content: prompt },
+    const messages: ChatMessage[] = [
+      { role: 'system', content: node.prompt ?? '' },
       { role: 'user', content: input },
     ];
-    let k = 1;
-    while (true) {
-      let completion;
-      try {
-        completion = await this.openai.chat.completions.create({
-          model: 'gpt-4o',
-          messages,
-          tools: node.tools,
-          max_tokens: 300,
-          stream: false,
-        });
-      } catch (error) {
-        if (this.isOpenAIQuotaError(error)) {
-          throw new OpenAIQuotaExceededError();
-        }
-        throw error;
+
+    for (let round = 1; ; round++) {
+      // On the last round, force a final text answer instead of more tool calls.
+      const lastRound = round >= this.settings.maxToolIterations;
+      const completion = await this.complete({
+        model,
+        max_tokens: this.settings.maxTokens,
+        messages,
+        ...(toolDefinitions.length > 0
+          ? {
+              tools: toolDefinitions,
+              tool_choice: lastRound ? 'none' : 'auto',
+            }
+          : {}),
+      });
+
+      usage.promptTokens += completion.usage?.prompt_tokens ?? 0;
+      usage.completionTokens += completion.usage?.completion_tokens ?? 0;
+
+      const message = completion.choices[0]?.message;
+      if (!message?.tool_calls?.length) {
+        return { output: message?.content ?? '', model, usage };
       }
 
-      const msg = completion.choices[0].message;
-      // TOOL CALL
-      if (msg.tool_calls && msg.tool_calls.length > 0) {
-        messages.push(msg);
-        for (let i = 0; i < msg.tool_calls.length; i++) {
-          const toolCall = msg.tool_calls[i];
-          if (toolCall.type !== 'function') {
-            continue;
-          }
-
-          const args = JSON.parse(toolCall.function.arguments);
-
-          let toolResult = '';
-
-          if (toolCall.function.name === 'get_weather') {
-            toolResult = (await this.getWeather(args.city)).toString();
-          } else if (toolCall.function.name === 'get_time') {
-            toolResult = (await this.getTime(args.timezone)).toString();
-          } else {
-            return 'Invalid tool call';
-          }
-          messages.push({
-            role: 'tool',
-            tool_call_id: toolCall.id,
-            content: toolResult,
-          });
-          console.log(`Tool call ${k++}:`, {
-            name: toolCall.function.name,
-            arguments: args,
-            result: toolResult,
-          });
-        }
-      } else {
-        return msg.content ?? '';
+      messages.push(message);
+      for (const call of message.tool_calls) {
+        if (call.type !== 'function') continue;
+        const result = await this.executeTool(
+          call.function.name,
+          call.function.arguments,
+        );
+        this.logger.debug(
+          `Agent ${node.id} round ${round}: ${call.function.name}`,
+        );
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: JSON.stringify(result),
+        });
       }
     }
   }
+
+  /**
+   * Tool errors are returned to the model as data rather than thrown, so it
+   * can recover (for example, by retrying with different arguments).
+   */
+  private async executeTool(name: string, rawArgs: string): Promise<unknown> {
+    const tool = TOOL_REGISTRY.get(name);
+    if (!tool) return { error: `Unknown tool "${name}"` };
+
+    let args: Record<string, unknown>;
+    try {
+      args = JSON.parse(rawArgs || '{}') as Record<string, unknown>;
+    } catch {
+      return { error: 'Tool arguments were not valid JSON' };
+    }
+
+    try {
+      return await tool.execute(args);
+    } catch (error) {
+      this.logger.warn(`Tool ${name} failed: ${String(error)}`);
+      return { error: `Tool "${name}" failed` };
+    }
+  }
+
+  /**
+   * Calls the model with a JSON-schema response format and parses the reply.
+   * Used for structured generation, e.g. designing a workflow.
+   */
+  async completeJson<T>(
+    messages: ChatMessage[],
+    schema: { name: string; schema: Record<string, unknown> },
+  ): Promise<{ value: T; model: string; usage: TokenUsage }> {
+    const model = this.settings.defaultModel;
+    const completion = await this.complete({
+      model,
+      messages,
+      max_tokens: Math.max(this.settings.maxTokens, 2000),
+      response_format: {
+        type: 'json_schema',
+        json_schema: { ...schema, strict: true },
+      },
+    });
+    const content = completion.choices[0]?.message?.content ?? '';
+    return {
+      value: JSON.parse(content) as T,
+      model,
+      usage: {
+        promptTokens: completion.usage?.prompt_tokens ?? 0,
+        completionTokens: completion.usage?.completion_tokens ?? 0,
+      },
+    };
+  }
+
+  private async complete(
+    params: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  ) {
+    try {
+      return await this.openai.chat.completions.create(params);
+    } catch (error) {
+      if (isQuotaError(error)) throw new OpenAIQuotaExceededError();
+      throw error;
+    }
+  }
+}
+
+function isQuotaError(error: unknown): boolean {
+  if (!(error instanceof OpenAI.APIError) || error.status !== 429) return false;
+  return (
+    error.code === 'insufficient_quota' || error.type === 'insufficient_quota'
+  );
 }

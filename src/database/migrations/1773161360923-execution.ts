@@ -1,5 +1,4 @@
 import {
-  ForeignKey,
   MigrationInterface,
   QueryRunner,
   Table,
@@ -72,7 +71,7 @@ export class migration1773161360923 implements MigrationInterface {
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.dropForeignKey('execution', 'FK_execution_workflow');
+    // Dropping the table also drops its foreign keys.
     await queryRunner.dropTable('execution');
   }
 }

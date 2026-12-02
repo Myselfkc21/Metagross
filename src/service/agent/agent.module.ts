@@ -1,10 +1,9 @@
 import { Module } from '@nestjs/common';
 import { AgentService } from './agent.service';
-import { TypeOrmModule } from '@nestjs/typeorm';
-import { AgentExecution } from 'src/database/entities/agent-execution.entity';
+import { ToolsController } from './tools.controller';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([AgentExecution])],
+  controllers: [ToolsController],
   providers: [AgentService],
   exports: [AgentService],
 })

@@ -1,187 +1,194 @@
-import { forwardRef, Inject, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Execution } from 'src/database/entities/execution.entity';
-import { Repository } from 'typeorm';
-import { createExecutionDto } from './dto/create-execution.dto';
+import { DataSource, Repository } from 'typeorm';
+import { paginate, toSkipTake } from '../../common/pagination';
+import { AgentStatus, ExecutionStatus } from '../../common/status';
+import { AgentExecution } from '../../database/entities/agent-execution.entity';
+import { Execution } from '../../database/entities/execution.entity';
+import { AgentService } from '../../service/agent/agent.service';
+import { DagService } from '../../service/dag/dag.service';
+import { OrchestratorService } from '../../service/orchestrator/orchestrator.service';
+import type { AuthUser } from '../auth/auth.decorators';
+import { QuotaService } from '../auth/quota.service';
+import {
+  isApprovalNode,
+  type WorkflowGraph,
+} from '../workflow/dto/workflow-graph.dto';
 import { WorkflowService } from '../workflow/workflow.service';
-import { AgentExecution } from 'src/database/entities/agent-execution.entity';
-import { OrchestratorService } from 'src/service/orchestrator/orchestrator.service';
-import { DagService } from 'src/service/dag/dag.service';
+import { ApprovalDecisionDto } from './dto/approval-decision.dto';
+import { CreateExecutionDto } from './dto/create-execution.dto';
+import { ExecutionQueryDto } from './dto/execution-query.dto';
+import { FeedbackDto } from './dto/feedback.dto';
+
+export type ExecutionWithAgents = Execution & { agents: AgentExecution[] };
 
 @Injectable()
 export class ExecutionService {
+  private readonly knownTools: Set<string>;
+
   constructor(
     @InjectRepository(Execution)
-    private readonly executionRepository: Repository<Execution>,
-    private readonly workflowService: WorkflowService,
+    private readonly executions: Repository<Execution>,
     @InjectRepository(AgentExecution)
-    private readonly agentExecutionRepository: Repository<AgentExecution>,
-    @Inject(forwardRef(() => OrchestratorService))
-    private readonly orchestratorService: OrchestratorService,
+    private readonly agentExecutions: Repository<AgentExecution>,
+    private readonly dataSource: DataSource,
+    private readonly workflowService: WorkflowService,
     private readonly dagService: DagService,
-  ) {}
-
-  async createExecution(executiondto: createExecutionDto) {
-    const { workflowId, input } = executiondto;
-    const workflow = await this.workflowService.getWorkflowById(workflowId);
-
-    if (!workflow) {
-      return {
-        success: false,
-        message: 'Workflow not found',
-      };
-    }
-    const execution = new Execution();
-    execution.workflow_id = workflowId;
-    execution.input = input;
-    execution.status = 'pending';
-    execution.start_time = new Date();
-
-    const executionToSave = await this.executionRepository.save(execution);
-
-    //looping through the dag to get the agents and setting their status to queue
-
-    const graph = workflow.data.graph;
-    await Promise.all(
-      graph.nodes.map(async (node) => {
-        const agentExecution = new AgentExecution();
-        agentExecution.execution_id = executionToSave.id;
-        agentExecution.agent_id = node.id;
-        agentExecution.status = 'queue';
-        await this.agentExecutionRepository.save(agentExecution);
-      }),
-    );
-
-    const dependencyMap = this.dagService.buildDependencyMap(
-      graph.nodes,
-      graph.edges,
-    );
-
-    await this.orchestratorService.startInitialAgents(
-      executionToSave.id.toString(),
-      dependencyMap,
-      graph,
-      input,
-    );
-
-    return {
-      success: true,
-      message: 'Execution created successfully',
-      data: executionToSave,
-    };
-  }
-
-  async updateStatus(
-    executionId: number,
-    agentId: string,
-    status: string,
-    output?: string,
+    private readonly orchestrator: OrchestratorService,
+    private readonly quota: QuotaService,
+    agentService: AgentService,
   ) {
-    const agent = await this.agentExecutionRepository.findOneBy({
-      execution_id: executionId,
-      agent_id: agentId,
-    });
-    if (!agent) {
-      console.log('Agent execution not found');
-      return {
-        success: 0,
-        message: 'Agent execution not found',
-      };
-    }
-    console.log(
-      `Updating status of agent ${agentId} in execution ${executionId} to ${status}`,
+    this.knownTools = new Set(
+      agentService.availableTools.map((tool) => tool.function.name),
     );
-    agent.status = status;
-    agent.end_time = new Date();
-    agent.output = output ? output : '';
-    await this.agentExecutionRepository.save(agent);
-
-    return {
-      success: 1,
-      message: 'Agent execution updated successfully',
-    };
   }
 
-  async updateExecutionStatus(executionId: number, status: string) {
-    const execution = await this.executionRepository.findOneBy({
-      id: executionId,
-    });
-    if (!execution) {
-      return {
-        success: 0,
-        message: 'Execution not found',
-      };
-    }
-    execution.status = status;
-    execution.end_time = new Date();
-    await this.executionRepository.save(execution);
-
-    return {
-      success: 1,
-      message: 'Execution updated successfully',
-    };
+  async create(
+    user: AuthUser,
+    { workflowId, input }: CreateExecutionDto,
+  ): Promise<Execution> {
+    const workflow = await this.workflowService.findOne(user.id, workflowId);
+    return this.launch(user, workflowId, workflow.graph, input);
   }
 
-  async getExecution(executionId: number) {
-    if (!Number.isInteger(executionId) || executionId <= 0) {
-      return {
-        success: 0,
-        message: 'Invalid execution id',
-      };
+  /**
+   * Validates a graph, then persists and starts a run of it. Used for normal
+   * runs and for Autopilot's sandboxed trial runs of a proposed graph.
+   */
+  async launch(
+    user: AuthUser,
+    workflowId: number,
+    graph: WorkflowGraph,
+    input: string,
+    { trialOf }: { trialOf?: number } = {},
+  ): Promise<Execution> {
+    const errors = this.dagService.validateExecutable(graph, this.knownTools);
+    if (errors.length > 0) {
+      throw new BadRequestException({ message: errors });
     }
+    await this.quota.consume(user);
 
-    const execution = await this.executionRepository.findOne({
-      where: { id: executionId },
-      relations: ['workflow'],
+    // Persist the execution and one row per agent atomically, so a half-created
+    // execution never shows up in the history.
+    const execution = await this.dataSource.transaction(async (manager) => {
+      const saved = await manager.save(
+        manager.create(Execution, {
+          workflow_id: workflowId,
+          user_id: user.id,
+          kind: trialOf ? 'trial' : 'run',
+          improvement_id: trialOf ?? null,
+          input,
+          graph,
+          status: ExecutionStatus.Pending,
+          start_time: new Date(),
+        }),
+      );
+      await manager.save(
+        graph.nodes.map((node) =>
+          manager.create(AgentExecution, {
+            execution_id: saved.id,
+            agent_id: node.id,
+            kind: isApprovalNode(node) ? 'approval' : 'agent',
+            status: AgentStatus.Queued,
+          }),
+        ),
+      );
+      return saved;
     });
-    if (!execution) {
-      return {
-        success: 0,
-        message: 'Execution not found',
-      };
+
+    try {
+      await this.orchestrator.start(execution, graph, {
+        autoApprove: !!trialOf,
+      });
+    } catch (error) {
+      await this.quota.refund(user);
+      await this.executions.update(execution.id, {
+        status: ExecutionStatus.Failed,
+        end_time: new Date(),
+      });
+      throw error;
     }
-    const agentExecutions = await this.agentExecutionRepository.findBy({
-      execution_id: executionId,
-    });
+    return { ...execution, status: ExecutionStatus.Running };
+  }
 
-    return {
-      success: 1,
-      message: 'Execution fetched successfully',
-      data: {
-        ...execution,
-        agents: agentExecutions,
+  /** An execution owned by `userId`; anyone else's is reported as not found. */
+  async findOne(userId: number, id: number): Promise<ExecutionWithAgents> {
+    const execution = await this.executions.findOne({
+      where: { id, user_id: userId },
+      relations: { workflow: true },
+    });
+    if (!execution) throw new NotFoundException(`Execution ${id} not found`);
+
+    const agents = await this.agentExecutions.find({
+      where: { execution_id: id },
+      order: { id: 'ASC' },
+    });
+    return { ...execution, agents };
+  }
+
+  async findAll(userId: number, query: ExecutionQueryDto) {
+    const [items, total] = await this.executions.findAndCount({
+      where: {
+        user_id: userId,
+        // Autopilot trial runs are shown on their improvement, not here.
+        kind: 'run',
+        ...(query.workflowId ? { workflow_id: query.workflowId } : {}),
+        ...(query.status ? { status: query.status } : {}),
       },
-    };
-  }
-
-  async getAllExecutions(page?: number, limit?: number) {
-    const sanitizedPage =
-      Number.isInteger(page) && page && page > 0 ? page : 1;
-    const sanitizedLimit =
-      Number.isInteger(limit) && limit && limit > 0
-        ? Math.min(limit, 100)
-        : 10;
-    const skip = (sanitizedPage - 1) * sanitizedLimit;
-
-    const [executions, total] = await this.executionRepository.findAndCount({
-      relations: ['workflow'],
-      skip,
-      take: sanitizedLimit,
+      // The list doesn't need each workflow's full graph.
+      relations: { workflow: true },
+      select: {
+        workflow: { id: true, name: true },
+      },
+      ...toSkipTake(query),
       order: { id: 'DESC' },
     });
+    return paginate(items, total, query);
+  }
 
-    return {
-      success: 1,
-      message: 'Executions fetched successfully',
-      data: {
-        items: executions,
-        pagination: {
-          page: sanitizedPage,
-          limit: sanitizedLimit,
-          total,
-          totalPages: Math.ceil(total / sanitizedLimit),
-        },
-      },
-    };
+  async decide(
+    userId: number,
+    id: number,
+    agentId: string,
+    { decision, comment }: ApprovalDecisionDto,
+  ): Promise<ExecutionWithAgents> {
+    await this.ensureOwned(userId, id);
+    await this.orchestrator.resolveApproval(
+      id,
+      agentId,
+      decision === 'approve',
+      comment,
+    );
+    return this.findOne(userId, id);
+  }
+
+  /** Records the user's verdict on a run's result. */
+  async rate(
+    userId: number,
+    id: number,
+    { rating, comment }: FeedbackDto,
+  ): Promise<ExecutionWithAgents> {
+    await this.ensureOwned(userId, id);
+    await this.executions.update(id, {
+      rating,
+      feedback: comment?.trim() || null,
+    });
+    return this.findOne(userId, id);
+  }
+
+  async cancel(userId: number, id: number): Promise<ExecutionWithAgents> {
+    await this.ensureOwned(userId, id);
+    await this.orchestrator.cancel(id);
+    return this.findOne(userId, id);
+  }
+
+  private async ensureOwned(userId: number, id: number): Promise<void> {
+    if (!(await this.executions.existsBy({ id, user_id: userId }))) {
+      throw new NotFoundException(`Execution ${id} not found`);
+    }
   }
 }

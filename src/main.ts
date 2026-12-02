@@ -1,43 +1,48 @@
+import { Logger, ValidationPipe } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { NestFactory, Reflector } from '@nestjs/core';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
-import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
-import { ClassSerializerInterceptor, ValidationPipe } from '@nestjs/common';
-import { useContainer } from 'class-validator';
-import { MicroserviceOptions, Transport } from '@nestjs/microservices';
+import {
+  AllExceptionsFilter,
+  ResponseEnvelopeInterceptor,
+} from './common/response';
+import type { AppConfig } from './config/configuration';
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
+  const config = app.get<ConfigService<AppConfig, true>>(ConfigService);
 
-  const config = new DocumentBuilder()
-    .setTitle('Project')
-    .setDescription('The API description')
-    .setVersion('1.0')
-    .addTag('backend')
-    .build();
   app.enableCors({
-    origin: true,
+    origin: config.get('corsOrigins', { infer: true }),
     credentials: true,
-    methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
   });
-
-  const documentFactory = () => SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api', app, documentFactory);
-
-  useContainer(app.select(AppModule), { fallbackOnErrors: true });
-
   app.useGlobalPipes(new ValidationPipe({ transform: true }));
+  app.useGlobalInterceptors(
+    new ResponseEnvelopeInterceptor(app.get(Reflector)),
+  );
+  app.useGlobalFilters(new AllExceptionsFilter());
+  app.enableShutdownHooks();
 
-  // app.connectMicroservice<MicroserviceOptions>({
-  //   transport: Transport.REDIS,
-  //   options: {
-  //     host: 'localhost',
-  //     port: 6379,
-  //   },
-  // });
+  SwaggerModule.setup('api', app, () =>
+    SwaggerModule.createDocument(
+      app,
+      new DocumentBuilder()
+        .setTitle('Metagross API')
+        .setDescription(
+          'Build multi-agent workflows as DAGs, run them, and stream progress live.',
+        )
+        .setVersion(process.env.npm_package_version ?? '0.1.0')
+        .build(),
+    ),
+  );
 
-  // await app.startAllMicroservices();
-
-  app.useGlobalInterceptors(new ClassSerializerInterceptor(app.get(Reflector)));
-  await app.listen(3000);
-  console.log(`Application is running on: ${await app.getUrl()}`);
+  const port = config.get('port', { infer: true });
+  await app.listen(port);
+  Logger.log(
+    `Listening on http://localhost:${port} (API docs at /api)`,
+    'Bootstrap',
+  );
 }
-bootstrap();
+
+void bootstrap();
