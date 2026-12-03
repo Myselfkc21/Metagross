@@ -13,5 +13,11 @@ export class AgentExecutions1773397621146 implements MigrationInterface {
     );
   }
 
-  public async down(queryRunner: QueryRunner): Promise<void> {}
+  public async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.changeColumn(
+      'agent_execution',
+      'output',
+      new TableColumn({ name: 'output', type: 'varchar', isNullable: true }),
+    );
+  }
 }

@@ -1,19 +1,21 @@
-import { forwardRef, Module } from '@nestjs/common';
-import { ExecutionService } from './execution.service';
-import { ExecutionController } from './execution.controller';
+import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { Execution } from 'src/database/entities/execution.entity';
+import { AgentExecution } from '../../database/entities/agent-execution.entity';
+import { Execution } from '../../database/entities/execution.entity';
+import { AgentModule } from '../../service/agent/agent.module';
+import { DagModule } from '../../service/dag/dag.module';
+import { OrchestratorModule } from '../../service/orchestrator/orchestrator.module';
 import { WorkflowModule } from '../workflow/workflow.module';
-import { AgentExecution } from 'src/database/entities/agent-execution.entity';
-import { DagModule } from 'src/service/dag/dag.module';
-import { OrchestratorModule } from 'src/service/orchestrator/orchestrator.module';
+import { ExecutionController } from './execution.controller';
+import { ExecutionService } from './execution.service';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([Execution, AgentExecution]),
     WorkflowModule,
     DagModule,
-    forwardRef(() => OrchestratorModule),
+    OrchestratorModule,
+    AgentModule,
   ],
   controllers: [ExecutionController],
   providers: [ExecutionService],

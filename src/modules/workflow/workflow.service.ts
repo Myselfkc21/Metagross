@@ -1,102 +1,87 @@
-import { Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Workflow } from 'src/database/entities/workflow.entity';
 import { Repository } from 'typeorm';
+import {
+  PaginationQueryDto,
+  paginate,
+  toSkipTake,
+} from '../../common/pagination';
+import { Workflow } from '../../database/entities/workflow.entity';
+import { DagService } from '../../service/dag/dag.service';
 import { CreateWorkflowDto } from './dto/create-workflow.dto';
 import { UpdateWorkflowDto } from './dto/update-workflow.dto';
+import { WorkflowGraph } from './dto/workflow-graph.dto';
+
+const EMPTY_GRAPH: WorkflowGraph = { nodes: [], edges: [] };
 
 @Injectable()
 export class WorkflowService {
   constructor(
     @InjectRepository(Workflow)
-    private workflowRepository: Repository<Workflow>,
+    private readonly workflows: Repository<Workflow>,
+    private readonly dagService: DagService,
   ) {}
 
-  async createWorkflow(createWorkflowDto: CreateWorkflowDto) {
-    const { name } = createWorkflowDto;
-    const workflow = new Workflow();
-    workflow.name = name;
-    workflow.graph = createWorkflowDto.graph || {};
-    await this.workflowRepository.save(workflow);
-    return {
-      success: 1,
-      message: 'common.company.created',
-      data: workflow,
-    };
+  async create(
+    userId: number,
+    { name, description, graph }: CreateWorkflowDto,
+  ): Promise<Workflow> {
+    const workflow = this.workflows.create({
+      user_id: userId,
+      name,
+      description: description ?? null,
+      graph: this.validated(graph ?? EMPTY_GRAPH),
+    });
+    return this.workflows.save(workflow);
   }
 
-  async getWorkflowById(id: number) {
-    const workflow = await this.workflowRepository.findOneBy({ id });
-    if (!workflow) {
-      throw new Error(`Workflow with id ${id} not found`);
-    }
-    return {
-      success: 1,
-      message: 'common.company.fetched',
-      data: workflow,
-    };
+  /** A workflow owned by `userId`; anyone else's is reported as not found. */
+  async findOne(userId: number, id: number): Promise<Workflow> {
+    const workflow = await this.workflows.findOneBy({ id, user_id: userId });
+    if (!workflow) throw new NotFoundException(`Workflow ${id} not found`);
+    return workflow;
   }
 
-  async getAllWorkflows(page?: number, limit?: number) {
-    const sanitizedPage =
-      Number.isInteger(page) && page && page > 0 ? page : 1;
-    const sanitizedLimit =
-      Number.isInteger(limit) && limit && limit > 0
-        ? Math.min(limit, 100)
-        : 10;
-    const skip = (sanitizedPage - 1) * sanitizedLimit;
-
-    const [workflows, total] = await this.workflowRepository.findAndCount({
-      skip,
-      take: sanitizedLimit,
+  async findAll(userId: number, query: PaginationQueryDto) {
+    const [items, total] = await this.workflows.findAndCount({
+      where: { user_id: userId },
+      ...toSkipTake(query),
       order: { id: 'DESC' },
     });
-
-    return {
-      success: 1,
-      message: 'common.company.fetched',
-      data: {
-        items: workflows,
-        pagination: {
-          page: sanitizedPage,
-          limit: sanitizedLimit,
-          total,
-          totalPages: Math.ceil(total / sanitizedLimit),
-        },
-      },
-    };
+    return paginate(items, total, query);
   }
 
-  async updateWorkflow(id: number, updateWorkflowDto: UpdateWorkflowDto) {
-    console.log('updateWorkflowDto', updateWorkflowDto.graph?.nodes);
-    const workflow = await this.workflowRepository.findOneBy({ id });
-    if (!workflow) {
-      throw new Error(`Workflow with id ${id} not found`);
-    }
-    const updatedWorkflow = new Workflow();
-    updatedWorkflow.id = workflow.id;
-    updatedWorkflow.name = updateWorkflowDto.name || workflow.name;
-    updatedWorkflow.graph = updateWorkflowDto.graph || workflow.graph;
-    await this.workflowRepository.save(updatedWorkflow);
-    return {
-      success: 1,
-      message: 'common.company.updated',
-      data: updatedWorkflow,
-    };
+  async update(
+    userId: number,
+    id: number,
+    { name, description, graph }: UpdateWorkflowDto,
+  ) {
+    const workflow = await this.findOne(userId, id);
+    if (name !== undefined) workflow.name = name;
+    if (description !== undefined) workflow.description = description;
+    if (graph !== undefined) workflow.graph = this.validated(graph);
+    return this.workflows.save(workflow);
   }
 
-  async deleteWorkflow(id: number) {
-    const workflow = await this.workflowRepository.findOneBy({ id });
-    if (!workflow) {
-      return {
-        success: 0,
-        message: 'Workflow not found',
-      };
+  async remove(userId: number, id: number): Promise<void> {
+    const { affected } = await this.workflows.delete({ id, user_id: userId });
+    if (!affected) throw new NotFoundException(`Workflow ${id} not found`);
+  }
+
+  /** Validates a graph without saving it (used by the AI generator). */
+  validate(graph: WorkflowGraph): string[] {
+    return this.dagService.validateStructure(graph);
+  }
+
+  private validated(graph: WorkflowGraph): WorkflowGraph {
+    const errors = this.dagService.validateStructure(graph);
+    if (errors.length > 0) {
+      throw new BadRequestException({ message: errors });
     }
-    await this.workflowRepository.delete(id);
-    return {
-      success: 1,
-      message: 'common.company.deleted',
-    };
+    return graph;
   }
 }
